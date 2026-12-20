@@ -1,0 +1,83 @@
+name: 构建未签名 IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  UPSTREAM_REPO: 91vrvd/qingyi
+  UPSTREAM_SHA: 9a4994e1e844e7c03797e8cce24f101be4dac0fb
+  VERSION: 0.1.0
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v4
+      - name: 选择 Xcode 26
+        run: |
+          set -e
+          if ls -d /Applications/Xcode_26*.app >/dev/null 2>&1; then
+            latest=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+            echo "选择 $latest"
+            sudo xcode-select -s "$latest/Contents/Developer"
+          fi
+          xcodebuild -version
+      - name: 拉取上游 qingyi 并精简改造
+        run: |
+          set -euo pipefail
+          rm -rf upstream upstream.tar.gz
+          mkdir -p upstream
+          curl -fsSL "https://github.com/${UPSTREAM_REPO}/archive/${UPSTREAM_SHA}.tar.gz" -o upstream.tar.gz
+          tar xzf upstream.tar.gz -C upstream --strip-components=1
+          python3 scripts/prepare.py upstream
+      - name: 解析 Swift 包并构建未签名 App
+        run: |
+          set -euo pipefail
+          rm -rf dist build.log
+          mkdir -p dist
+          xcodebuild -resolvePackageDependencies -project iOS/Lingjing.xcodeproj -scheme Lingjing -derivedDataPath "$RUNNER_TEMP/DerivedData" 2>&1 | tee build.log
+          xcodebuild clean build -project iOS/Lingjing.xcodeproj -scheme Lingjing -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION=1 2>&1 | tee -a build.log
+      - name: 打包 IPA 并检查结构
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Lingjing.app"
+          test -d "$APP"
+          rm -rf dist/Payload
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          VERSION="${VERSION}" python3 scripts/inspect_ipa.py dist/Payload
+          (cd dist && COPYFILE_DISABLE=1 zip -qry "../ScreenTranslator-${VERSION}-unsigned.ipa" Payload)
+          shasum -a 256 "ScreenTranslator-${VERSION}-unsigned.ipa" | tee "ScreenTranslator-${VERSION}-unsigned.ipa.sha256"
+          unzip -l "ScreenTranslator-${VERSION}-unsigned.ipa" | head -80
+      - name: 提交改造后的源码
+        if: always()
+        run: |
+          if [ -d iOS ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "同步精简改造后的 qingyi 源码 [skip ci]"
+              git push
+            fi
+          fi
+      - name: 创建或更新 Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="v${VERSION}"
+          [ -f build.log ] || echo "构建尚未运行到 xcodebuild，请查看 Actions 日志。" > build.log
+          ASSETS=(build.log)
+          if [ -f "ScreenTranslator-${VERSION}-unsigned.ipa" ]; then
+            ASSETS+=("ScreenTranslator-${VERSION}-unsigned.ipa" "ScreenTranslator-${VERSION}-unsigned.ipa.sha256" "dist/IPA_STRUCTURE.md")
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$TAG" --title "屏幕翻译 v${VERSION} 未签名 IPA" --notes-file docs/RELEASE_NOTES.md --prerelease "${ASSETS[@]}"
+          fi
+          gh release view "$TAG" --json tagName,url,assets --jq '.'
