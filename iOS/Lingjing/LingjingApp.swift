@@ -127,7 +127,7 @@ struct GlassTabBar: View {
     private let voiceTicker = Timer.publish(every: 0.10, on: .main, in: .common).autoconnect()
 
     init() {
-        qyLog("app launched version=0.1.2 build=3")
+        qyLog("app launched version=0.1.3 build=4")
         LingjingShortcuts.updateAppShortcutParameters()
         // Existing installations have already been set up; don't interrupt them.
         if UserDefaults.standard.bool(forKey: "nativeThemeDefault20261101"),
@@ -323,7 +323,7 @@ private struct InitialLanguageSetup: View {
             }
             .navigationTitle("欢迎使用屏幕翻译")
             .mistSheet()
-            .task(id: "\(source.rawValue)|\(target.rawValue)") {
+            .task(id: "\(source.rawValue)|\(target.rawValue)|\(MLKitEngine.preferFast)") {
                 while !Task.isCancelled {
                     modelsReady = MLKitEngine.modelDownloaded(source.code) && MLKitEngine.modelDownloaded(target.code)
                     // A failed download (no access to the server) shows 下载 again.
@@ -775,7 +775,7 @@ struct TranslationReadinessView: View {
         .sheet(isPresented: $showModels) {
             NavigationStack { MLKitModelsView() }
         }
-        .task(id: "\(source.rawValue)|\(target.rawValue)") {
+        .task(id: "\(source.rawValue)|\(target.rawValue)|\(MLKitEngine.preferFast)") {
             while !Task.isCancelled {
                 if MLKitEngine.preferFast {
                     // Default engine: report the offline models, not Apple's packs.
@@ -894,18 +894,21 @@ extension View {
         revision += 1
         let current = revision
         checking = true
-        sources = []
-        targets = []
+        // Availability belongs to the selected engine. ML Kit readiness below is
+        // reported separately from Apple's language-pack availability; never clear
+        // a valid ML Kit language merely because Apple says its pair is unavailable.
+        if MLKitEngine.preferFast {
+            let supported = Set(AppLanguage.targets.filter { MLKitEngine.language($0.code) != nil })
+            guard current == revision, !Task.isCancelled else { return }
+            sources = supported
+            targets = supported
+            checking = false
+            return
+        }
         let availability = LanguageAvailability()
         var installed: Set<AppLanguage> = []
-        // Translation availability is a pair property. A language appears in
-        // both pickers when any installed pair includes it; the selected pair
-        // is checked separately by TranslationReadinessView.
-        if MLKitEngine.preferFast {
-            for lang in AppLanguage.targets where MLKitEngine.modelDownloaded(lang.code) {
-                installed.insert(lang)
-            }
-        }
+        // Apple Translation availability is a pair property. A language appears
+        // in both pickers when any installed pair includes it.
         for fromLanguage in AppLanguage.targets {
             guard let from = fromLanguage.code else { continue }
             for toLanguage in AppLanguage.targets where fromLanguage != toLanguage {

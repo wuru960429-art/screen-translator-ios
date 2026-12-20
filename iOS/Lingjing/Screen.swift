@@ -356,6 +356,8 @@ struct ScreenStatusHero: View {
     private var previewStartedAt = Date.distantPast
     private var previewSequence = 0
     @Published private(set) var lastError = ""
+    private var userStopped = UserDefaults.standard.bool(forKey: "screenUserStopped")
+    private var pipRegionStableFrames = 0
     private var translationTask: Task<Void, Never>?
     private var translationRenderTask: Task<Void, Never>?
     private var translationSequence = 0
@@ -400,7 +402,13 @@ struct ScreenStatusHero: View {
     @Published private(set) var broadcastRunning = false
 
     func beginAwaitingSystem() {
-        guard !broadcastRunning else { return }
+        // Only an explicit new start may clear the persisted stop latch.
+        if broadcastRunning && !userStopped { return }
+        userStopped = false
+        UserDefaults.standard.set(false, forKey: "screenUserStopped")
+        if let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("voice.stop"))
+        }
         awaitingSystem = true
         awaitingSince = Date()
         status = "等待系统确认"
@@ -412,6 +420,40 @@ struct ScreenStatusHero: View {
         awaitingSystem = false
         if !active { status = "准备就绪" }
     }
+
+    /// Stop both surfaces: PiP in the host and the ReplayKit broadcast extension.
+    /// The persisted latch prevents a stale running frame/state from auto-starting
+    /// PiP again, including after the user kills and reopens the app.
+    func stopSession() {
+        userStopped = true
+        UserDefaults.standard.set(true, forKey: "screenUserStopped")
+        awaitingSystem = false
+        if let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup) {
+            do {
+                try "stop".write(to: folder.appendingPathComponent("voice.stop"), atomically: true, encoding: .utf8)
+                try "stopped".write(to: folder.appendingPathComponent("capture.state"), atomically: true, encoding: .utf8)
+                qyLog("user stop written to voice.stop and capture.state")
+            } catch {
+                lastError = "写入广播停止请求失败：\(error.localizedDescription)"
+                qyLog("user stop file failed: \(error.localizedDescription)")
+            }
+        } else {
+            lastError = "停止时共享容器不可用；已关闭本机画中画并锁定自动启动"
+        }
+        broadcastRunning = false
+        endSession(reason: "已停止翻译")
+    }
+
+    func reopenDisplay() {
+        guard active, !userStopped else { return }
+        pipPrestarted = true
+        status = "正在重新开启画中画"
+        // start() previously left `closing` true after stop(), so retries could
+        // be ignored forever. beginSession resets that state and old stop tasks.
+        pip.beginSession(persistentRetries: true)
+        pip.start()
+    }
+
     private var lastTranslationProgress = Date.distantPast
     private var translationWatchdogResets = 0
     private var lastPiPRegionWritten: CGRect?
@@ -572,6 +614,11 @@ struct ScreenStatusHero: View {
             broadcastRunning = running
             qyLog("capture state -> \(state.isEmpty ? "none" : state)")
         }
+        if userStopped {
+            if active || pipPrestarted { endSession(reason: "已停止翻译") }
+            status = "已停止翻译"
+            return
+        }
         if running && awaitingSystem { awaitingSystem = false }
         if awaitingSystem && Date().timeIntervalSince(awaitingSince) > 90 { cancelAwaitingSystem() }
         if FileManager.default.fileExists(atPath: folder.appendingPathComponent("voice.mode").path) {
@@ -689,7 +736,18 @@ struct ScreenStatusHero: View {
                         if self.pip.selfPiPRegion == nil {
                             qyLog("pip region located: \(region)")
                         }
+                        if let previous = self.pip.selfPiPRegion {
+                            let delta = max(abs(previous.minX - region.minX), abs(previous.minY - region.minY),
+                                            abs(previous.width - region.width), abs(previous.height - region.height))
+                            self.pipRegionStableFrames = delta < 0.03 ? self.pipRegionStableFrames + 1 : 1
+                        } else {
+                            self.pipRegionStableFrames = 1
+                        }
                         self.pip.selfPiPRegion = region
+                        if self.pipRegionStableFrames >= 2, self.pip.showsLocatorMarks {
+                            self.pip.showsLocatorMarks = false
+                            qyLog("pip region stable; locator marks hidden")
+                        }
                         self.lastPiPFound = Date()
                         self.pipMismatchSince = nil
                     } else if Date().timeIntervalSince(self.lastPiPFound) > 1 {
@@ -701,6 +759,7 @@ struct ScreenStatusHero: View {
                             self.lastError = "画中画定位暂时丢失，已遮住递归画面并等待重新定位"
                         }
                         self.pip.selfPiPRegion = nil
+                        self.pipRegionStableFrames = 0
                     }
                 }
                 if !self.active {
@@ -752,6 +811,7 @@ struct ScreenStatusHero: View {
             translationWatchdogResets += 1
             qyLog("translation watchdog reset")
             translator.resetSessions()
+            MLKitEngine.shared.resetTranslators(reason: "translation watchdog")
             translationStage = "翻译超时，已重试"
             scheduleTranslation()
         }
@@ -768,6 +828,14 @@ struct ScreenStatusHero: View {
             let stateAge = (try? folder.appendingPathComponent("capture.state")
                 .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
                 .map { Date().timeIntervalSince($0) } ?? .infinity
+            let ocrFrameAge = (try? ocrFrame.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                .map { Date().timeIntervalSince($0) } ?? .infinity
+            if ocrFrameAge > 4, Date().timeIntervalSince(lastOCRRecoveryAt) > 4 {
+                qyLog("OCR frame watchdog: age=\(Int(ocrFrameAge * 1000))ms")
+                resetRecognitionAfterTimeout()
+                lastError = "OCR 帧超过 4 秒未更新；已请求重试，扩展写帧错误见诊断页"
+                status = "OCR 画面超过 4 秒未更新，正在重试"
+            }
             if frameAge > 4 {
                 status = stateAge > 4
                     ? "广播扩展已停止写帧；请停止后重新开始屏幕共享"
@@ -1049,6 +1117,7 @@ struct ScreenStatusHero: View {
                     self.scheduleTranslationRender()
                 }, progress: { stage in
                     self.translationStage = stage
+                    self.lastTranslationProgress = Date()
                     if stage.hasPrefix("合并") { qyLog(stage) }
                 })
                 guard !Task.isCancelled, self.active, self.source == selected else { return }
@@ -1083,11 +1152,12 @@ struct ScreenStatusHero: View {
         let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup)
         let state = folder.flatMap { try? String(contentsOf: $0.appendingPathComponent("capture.state"), encoding: .utf8) } ?? "无法读取"
         return """
-        App 版本：0.1.2 (3)
+        App 版本：0.1.3 (4)
         当前状态：\(status)
         capture.state：\(state)
         frame.jpg：\(folder.map { fileInfo("frame.jpg", in: $0) } ?? "共享容器不可用")
         ocr-frame.jpg：\(folder.map { fileInfo("ocr-frame.jpg", in: $0) } ?? "共享容器不可用")
+        扩展写帧错误：\(folder.flatMap { try? String(contentsOf: $0.appendingPathComponent("capture-write-error.txt"), encoding: .utf8) } ?? "无记录")
         正在读取预览：\(loadingPreview)（\(String(format: "%.1f", Date().timeIntervalSince(previewStartedAt))) 秒）
         正在 OCR：\(processingOCR)（\(String(format: "%.1f", Date().timeIntervalSince(recognitionStartedAt))) 秒）
         最近 OCR：\(blocks.count) 块 · \(lastOCRDurationMs) ms · \(formatter.string(from: lastOCRRanAt))
@@ -1252,7 +1322,7 @@ struct ScreenHome: View {
                     .font(.caption).foregroundStyle(.white.opacity(0.88))
                 if model.active {
                     HStack {
-                        Button("重新开启画中画") { model.pip.start() }
+                        Button("重新开启画中画") { model.reopenDisplay() }
                         Spacer()
                         Button("定格到智能镜头") {
                             if let image = model.latest { lens.load(image); showFrozen = true }
@@ -1293,7 +1363,7 @@ struct ScreenHome: View {
                 model.languagePairChanged()
             }
         }
-        .task(id: "\(model.source.rawValue)|\(model.target.rawValue)") { await installedLanguages.refresh(source: model.source, target: model.target, speech: false) }
+        .task(id: "\(model.source.rawValue)|\(model.target.rawValue)|\(MLKitEngine.preferFast)") { await installedLanguages.refresh(source: model.source, target: model.target, speech: false) }
         .onReceive(NotificationCenter.default.publisher(for: .init("QingyiLanguagePacksChanged"))) { _ in Task { await installedLanguages.refresh(source: model.source, target: model.target, speech: false) } }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in Task { await installedLanguages.refresh(source: model.source, target: model.target, speech: false) } }
         .onAppear {
@@ -1397,12 +1467,12 @@ struct ScreenHome: View {
                             MistPrimaryButton(title: "重新打开面板", systemImage: "record.circle", action: startTapped)
                         }
                     case .starting, .running:
-                        MistPrimaryButton(title: "停止翻译", systemImage: "stop.fill", quiet: true) { pickerTrigger += 1 }
+                        MistPrimaryButton(title: "停止翻译", systemImage: "stop.fill", quiet: true) { model.stopSession() }
                     case .pipClosed:
                         HStack(spacing: 10) {
-                            MistPrimaryButton(title: "停止", systemImage: "stop.fill", quiet: true) { pickerTrigger += 1 }
+                            MistPrimaryButton(title: "停止", systemImage: "stop.fill", quiet: true) { model.stopSession() }
                                 .frame(width: 120)
-                            MistPrimaryButton(title: "重开小窗", systemImage: "pip.enter") { model.pip.start() }
+                            MistPrimaryButton(title: "重开小窗", systemImage: "pip.enter") { model.reopenDisplay() }
                         }
                     }
                     HStack(spacing: 10) {
@@ -1435,7 +1505,7 @@ struct ScreenHome: View {
                 Text("屏幕翻译").font(.largeTitle.bold()).padding(.top, 12)
                 ScreenStatusHero(model: model, pip: model.pip,
                                  onStart: startTapped,
-                                 onStop: { pickerTrigger += 1 })
+                                 onStop: { model.stopSession() })
                     .padding(18).nativeThemeCard()
                 VStack(alignment: .leading, spacing: 0) {
                     HStack { Text("原文语言").font(.subheadline.bold()); Spacer(); Picker("原文", selection: $model.source) { ForEach(installedLanguages.sourceOptions(current: model.source, auto: true)) { Text(installedLanguages.sourceLabel($0)).tag($0).disabled($0 != .auto && !installedLanguages.sources.contains($0)) } }.labelsHidden() }.padding(18)
@@ -1480,7 +1550,7 @@ struct ScreenHome: View {
                     Button { showScope = true } label: { VStack(alignment: .leading, spacing: 10) { Image(systemName: "viewfinder").font(.title3); Text("翻译范围").font(.headline); Text(model.scope.rawValue).font(.caption); HStack { Spacer(); Image(systemName: "arrow.up.right").foregroundStyle(.white).padding(10).background(.black, in: Circle()) } }.frame(maxWidth: .infinity, alignment: .leading).padding(15).foregroundStyle(.black).themeFourCard(Color(red: 0.78, green: 0.71, blue: 0.91)) }.buttonStyle(.plain)
                     Button { showDisplayMode = true } label: { VStack(alignment: .leading, spacing: 10) { Image(systemName: "rectangle.on.rectangle").font(.title3); Text("显示方式").font(.headline); Text(model.displayMode.rawValue).font(.caption); HStack { Spacer(); Image(systemName: "arrow.up.right").foregroundStyle(.white).padding(10).background(.black, in: Circle()) } }.frame(maxWidth: .infinity, alignment: .leading).padding(15).foregroundStyle(.black).themeFourCard(Color(red: 1, green: 0.92, blue: 0.58)) }.buttonStyle(.plain)
                 }
-                if model.active { HStack { Button("重新开启画中画") { model.pip.start() }; Spacer(); Button("定格到智能镜头") { if let image = model.latest { lens.load(image); showFrozen = true } } }.padding(16).themeFourCard() }
+                if model.active { HStack { Button("重新开启画中画") { model.reopenDisplay() }; Spacer(); Button("定格到智能镜头") { if let image = model.latest { lens.load(image); showFrozen = true } } }.padding(16).themeFourCard() }
                 if !model.translated.isEmpty { VStack(alignment: .leading) { Text("最新译文").font(.caption).foregroundStyle(.secondary); Text(model.translated).textSelection(.enabled) }.frame(maxWidth: .infinity, alignment: .leading).padding(18).themeFourCard() }
                 HStack { VStack(alignment: .leading) { Text("画中画状态").font(.headline); PiPStatusView(pip: model.pip); if model.active { Button("关闭画中画") { model.stopDisplay() }.font(.caption) } }; Spacer() }.padding(18).themeFourCard()
                 Text("结束采集请在系统屏幕共享面板中停止。") .font(.footnote).foregroundStyle(.secondary)
@@ -1514,7 +1584,7 @@ struct ScreenHome: View {
                     BroadcastPicker(onTap: { model.beginAwaitingSystem() }).frame(width: 55, height: 55)
                     VStack(alignment: .leading, spacing: 3) { Text("开启翻译").font(.headline); Text("点击左侧按钮授权屏幕共享").font(.caption).foregroundStyle(.secondary) }; Spacer()
                 }.padding(15).themeThreeCard()
-                if model.active { HStack { Button("重新开启画中画") { model.pip.start() }; Spacer(); Button("定格到智能镜头") { if let image = model.latest { lens.load(image); showFrozen = true } } }.padding(18).themeThreeCard() }
+                if model.active { HStack { Button("重新开启画中画") { model.reopenDisplay() }; Spacer(); Button("定格到智能镜头") { if let image = model.latest { lens.load(image); showFrozen = true } } }.padding(18).themeThreeCard() }
                 if !model.translated.isEmpty { VStack(alignment: .leading) { Text("最新译文").font(.caption).foregroundStyle(.secondary); Text(model.translated).textSelection(.enabled) }.frame(maxWidth: .infinity, alignment: .leading).padding(18).themeThreeCard() }
                 HStack { VStack(alignment: .leading) { Text("画中画状态").font(.headline); PiPStatusView(pip: model.pip); if model.active { Button("关闭画中画") { model.stopDisplay() }.font(.caption) } }; Spacer() }.padding(18).themeThreeCard()
                 Text("结束采集请在 iOS 屏幕共享面板中停止「屏幕翻译录制」。").font(.footnote).foregroundStyle(.secondary)
@@ -1566,7 +1636,7 @@ struct ScreenHome: View {
                 }.padding(14).background(Color(red: 0.9, green: 0.36, blue: 0.31).opacity(0.34), in: RoundedRectangle(cornerRadius: 26)).clearGlass(26)
                 if model.active {
                     HStack {
-                        Button("重新开启画中画") { model.pip.start() }
+                        Button("重新开启画中画") { model.reopenDisplay() }
                         Spacer()
                         Button("定格到智能镜头") { if let image = model.latest { lens.load(image); showFrozen = true } }
                     }.padding(16).clearGlass(22)
@@ -2041,12 +2111,12 @@ final class SampleVideoView: UIView {
                 layered = overlay.composited(over: layered)
             }
             var translatedFrame = layered.composited(over: background)
-            if isActuallyActive && selfPiPRegion == nil {
+            if selfPiPRegion == nil {
                 // AVKit exposes no PiP coordinates. Until the markers are found,
                 // never feed the recursive mirror back into the PiP window.
                 translatedFrame = background
             }
-            if isActuallyActive, let selfPiPRegion {
+            if let selfPiPRegion {
                 let masked = selfPiPRegion.intersection(region)
                 if !masked.isNull, masked.width > 0, masked.height > 0 {
                     let topRect = CGRect(x: imageRect.minX + (masked.minX - region.minX) / region.width * imageRect.width,
@@ -2087,7 +2157,7 @@ final class SampleVideoView: UIView {
         if let pixelPool { CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pixelPool, &pixel) }
         guard let pixel else { return }
         var framed = composed
-        if voiceCaption == nil {
+        if voiceCaption == nil && showsLocatorMarks {
             // Four small dark dots in the corners. ReplayKit captures our own
             // PiP; the dots let every frame find where the window is, so the
             // white cover follows it while it is dragged or resized. They are
@@ -2312,6 +2382,8 @@ final class SampleVideoView: UIView {
     }
 
     func start() {
+        stopTask?.cancel()
+        closing = false
         controller?.canStartPictureInPictureAutomaticallyFromInline = true
         autoStartEnabled = true
         startAttempts = 0
@@ -2549,6 +2621,10 @@ private enum PiPRegionDetector {
                                           space: CGColorSpaceCreateDeviceRGB(),
                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                                               | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            // CGContext.draw inverts Y by default in a raw bitmap context.
+            // Convert to UIKit top-left rows before marker/color analysis.
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: 1, y: -1)
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
@@ -2665,6 +2741,8 @@ private struct PiPBackgroundSampler {
                                           space: CGColorSpaceCreateDeviceRGB(),
                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                                               | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.translateBy(x: 0, y: CGFloat(imageHeight))
+            context.scaleBy(x: 1, y: -1)
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight))
             return true
         }

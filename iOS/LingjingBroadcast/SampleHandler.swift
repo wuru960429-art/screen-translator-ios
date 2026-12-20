@@ -51,6 +51,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var ocrFramesWritten = 0
     private var jpegFailures = 0
     private var lastJPEGErrorLog = Date.distantPast
+    private var stopMonitor: DispatchSourceTimer?
+    private let stopLock = NSLock()
+    private var stopRequested = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         lastPreview = .distantPast
@@ -62,20 +65,34 @@ final class SampleHandler: RPBroadcastSampleHandler {
         ocrFramesWritten = 0
         jpegFailures = 0
         voiceMode = false
+        stopMonitor?.cancel()
+        stopMonitor = nil
+        stopLock.lock()
+        stopRequested = false
+        stopLock.unlock()
         broadcastLog("broadcast started")
         audioBytes.removeAll(keepingCapacity: true)
         audioFrames = 0
         guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return }
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent("voice.stop"))
+        // Do not delete voice.stop here: an explicit new start clears it in the
+        // host app. Keeping it closes the start→stop race before frames arrive.
         for file in ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
             where file.lastPathComponent.hasPrefix("voice-audio-") {
             try? FileManager.default.removeItem(at: file)
         }
         pipMask = nil
-        for name in ["frame.jpg", "ocr-frame.jpg", "capture-result.json", "pip-region.txt"] {
+        for name in ["frame.jpg", "ocr-frame.jpg", "capture-result.json", "pip-region.txt", "capture-write-error.txt"] {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
         writeState("running", to: folder)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.wuru.screentranslator.broadcast.stop"))
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            _ = self.finishIfStopRequested(folder)
+        }
+        stopMonitor = timer
+        timer.resume()
     }
 
     override func broadcastPaused() {
@@ -91,6 +108,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
+        stopMonitor?.cancel()
+        stopMonitor = nil
         broadcastLog("broadcast finished preview=\(previewFramesWritten) ocr=\(ocrFramesWritten) jpegFailures=\(jpegFailures)")
         if let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
             flushAudio(to: folder)
@@ -106,13 +125,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return }
         if Date().timeIntervalSince(lastModeCheck) > 0.1 {
-            if FileManager.default.fileExists(
-                atPath: folder.appendingPathComponent("voice.stop").path) {
-                try? FileManager.default.removeItem(at: folder.appendingPathComponent("voice.stop"))
-                finishBroadcastWithError(NSError(domain: "com.wuru.screentranslator.voice",
-                    code: 0, userInfo: [NSLocalizedDescriptionKey: "语音字幕已关闭"]))
-                return
-            }
+            if finishIfStopRequested(folder) { return }
             let nextVoiceMode = FileManager.default.fileExists(
                 atPath: folder.appendingPathComponent("voice.mode").path)
             if (nextVoiceMode && !voiceMode) || Date().timeIntervalSince(lastStateRefresh) > 0.8 {
@@ -157,18 +170,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
         autoreleasepool {
             let input = CIImage(cvPixelBuffer: buffer)
             if shouldPreview {
-                lastPreview = now
                 if writeJPEG(input, longestSide: 780, quality: 0.5,
                              to: folder.appendingPathComponent("frame.jpg")) {
+                    lastPreview = now
                     previewFramesWritten += 1
                 }
             }
             if shouldOCRFrame {
-                lastOCRFrame = now
-                if settled { pendingSettle = false }
                 if writeJPEG(input, longestSide: 1440, quality: 0.76,
                              to: folder.appendingPathComponent("ocr-frame.jpg")) {
+                    lastOCRFrame = now
                     ocrFramesWritten += 1
+                    if settled { pendingSettle = false }
                 }
             }
         }
@@ -226,6 +239,25 @@ final class SampleHandler: RPBroadcastSampleHandler {
             count += 1
         }
         return count
+    }
+
+    private func finishIfStopRequested(_ folder: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("voice.stop").path) else { return false }
+        stopLock.lock()
+        if stopRequested {
+            stopLock.unlock()
+            return true
+        }
+        stopRequested = true
+        stopLock.unlock()
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("voice.stop"))
+        writeState("stopped", to: folder)
+        broadcastLog("stop request received; finishing broadcast")
+        stopMonitor?.cancel()
+        stopMonitor = nil
+        finishBroadcastWithError(NSError(domain: "com.wuru.screentranslator.stop",
+            code: 0, userInfo: [NSLocalizedDescriptionKey: "屏幕翻译已停止"]))
+        return true
     }
 
     private func receiveAppAudio(_ sample: CMSampleBuffer, folder: URL) {
@@ -359,6 +391,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard Date().timeIntervalSince(lastJPEGErrorLog) > 5 else { return }
         lastJPEGErrorLog = Date()
         broadcastLog("JPEG failure #\(jpegFailures): \(message)")
+        if let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+            let text = "\(ISO8601DateFormatter().string(from: Date())) · 累计 \(jpegFailures) 次 · \(message)"
+            try? text.write(to: folder.appendingPathComponent("capture-write-error.txt"), atomically: true, encoding: .utf8)
+        }
     }
 
     private func writeState(_ state: String, to folder: URL) {

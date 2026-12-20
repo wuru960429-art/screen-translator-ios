@@ -8,6 +8,31 @@ import MLKitTranslate
 /// Models (~30 MB per language) are downloaded once, then everything runs
 /// locally. Whenever ML Kit is not ready or fails, nil is returned and the
 /// caller falls back to Apple Translation, so nothing is ever left untranslated.
+private final class MLKitContinuationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var finished = false
+
+    init(_ continuation: CheckedContinuation<String?, Never>) {
+        self.continuation = continuation
+    }
+
+    /// Returns true only for the first completion (native callback or timeout).
+    func finish(_ value: String?) -> Bool {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return false
+        }
+        finished = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: value)
+        return true
+    }
+}
+
 @MainActor final class MLKitEngine {
     static let shared = MLKitEngine()
 
@@ -52,6 +77,15 @@ import MLKitTranslate
         ready.removeAll()
         lastFailure.removeAll()
         statusText = "已更新离线模型"
+    }
+
+    func resetTranslators(reason: String) {
+        translators.removeAll()
+        ready.removeAll()
+        downloading.removeAll()
+        lastFailure.removeAll()
+        statusText = "翻译器已重置，正在重新准备"
+        qyLog("mlkit translators reset: \(reason)")
     }
 
     static func modelDownloaded(_ code: String?) -> Bool {
@@ -130,6 +164,24 @@ import MLKitTranslate
         return translator
     }
 
+    /// ML Kit's callback is not Swift-Concurrency cancellable. Resume exactly once
+    /// from either the callback or this timeout so a lost callback cannot hang a
+    /// task group forever. Late native callbacks are ignored by the box.
+    private func translateWithTimeout(_ translator: Translator, input: String) async -> String? {
+        await withCheckedContinuation { continuation in
+            let box = MLKitContinuationBox(continuation)
+            translator.translate(input) { translated, error in
+                _ = box.finish(error == nil ? translated : nil)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(4))
+                if box.finish(nil) {
+                    qyLog("mlkit single request timed out after 4s")
+                }
+            }
+        }
+    }
+
     /// Translate texts in order. Returns nil when ML Kit cannot serve this pair
     /// right now (model still downloading, unsupported, or any error).
     func translate(_ texts: [String], source: String, target: String) async -> [String]? {
@@ -153,22 +205,25 @@ import MLKitTranslate
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var outputs = [String?](repeating: nil, count: inputs.count)
-        await withTaskGroup(of: (Int, String?).self) { group in
-            for (index, input) in inputs.enumerated() {
-                group.addTask { @MainActor in
-                    if input.isEmpty { return (index, "") }
-                    let result: String? = await withCheckedContinuation { continuation in
-                        translator.translate(input) { translated, error in
-                            continuation.resume(returning: error == nil ? translated : nil)
-                        }
+        // At most four calls per Translator. The previous whole-page task group
+        // could issue 30 concurrent requests and amplified any native hang.
+        for start in stride(from: 0, to: inputs.count, by: 4) {
+            if Task.isCancelled { return nil }
+            let end = min(start + 4, inputs.count)
+            await withTaskGroup(of: (Int, String?).self) { group in
+                for index in start..<end {
+                    group.addTask { @MainActor in
+                        if inputs[index].isEmpty { return (index, "") }
+                        let result = await self.translateWithTimeout(translator, input: inputs[index])
+                        return (index, result)
                     }
-                    return (index, result)
                 }
+                for await (index, result) in group { outputs[index] = result }
             }
-            for await (index, result) in group { outputs[index] = result }
         }
         guard !outputs.contains(where: { $0 == nil }) else {
-            qyLog("mlkit translate had failures, falling back")
+            qyLog("mlkit translate failed/timed out; translators reset, falling back")
+            resetTranslators(reason: "translate failed or timed out")
             return nil
         }
         return outputs.map { $0 ?? "" }
