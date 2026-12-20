@@ -10,7 +10,7 @@ iPhone 实时屏幕翻译 App：ReplayKit 共享屏幕 → 广播扩展只搬画
 |---|---|
 | 主 App 包名 | `com.wuru.screentranslator` |
 | 广播扩展包名 | `com.wuru.screentranslator.broadcast` |
-| App Group | `group.com.wuru.screentranslator` |
+| App Group | `group.816bdd632d906e04.5` |
 | 显示名 | 屏幕翻译（广播扩展：屏幕翻译录制） |
 | 最低系统 | iOS 26.0（用户 iPhone iOS 27.2.1 可装） |
 | 目标数 | 2 个：主 App `Lingjing` + 广播扩展 `LingjingBroadcast`（已删除 qingyi 的 Share/Widget） |
@@ -18,10 +18,10 @@ iPhone 实时屏幕翻译 App：ReplayKit 共享屏幕 → 广播扩展只搬画
 
 ## 下载未签名 IPA
 
-- Release 页面：<https://github.com/wuru960429-art/screen-translator-ios/releases/tag/v0.1.0>
+- Release 页面：<https://github.com/wuru960429-art/screen-translator-ios/releases/tag/v0.1.1>
 - 主要资产：
-  - `ScreenTranslator-0.1.0-unsigned.ipa`
-  - `ScreenTranslator-0.1.0-unsigned.ipa.sha256`
+  - `ScreenTranslator-0.1.1-unsigned.ipa`
+  - `ScreenTranslator-0.1.1-unsigned.ipa.sha256`
   - `IPA_STRUCTURE.md`（IPA 结构检查报告）
   - `build.log`（Actions 编译日志）
 - 中文安装步骤（全能签）：[docs/INSTALL_QUANNAENGQIAN.md](docs/INSTALL_QUANNAENGQIAN.md)
@@ -47,15 +47,11 @@ iPhone 实时屏幕翻译 App：ReplayKit 共享屏幕 → 广播扩展只搬画
 - `docs/RELEASE_NOTES.md`：Release 说明
 - `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`：许可与第三方组件声明
 
-## 全能签签名风险（重要）
+## 全能签签名说明
 
-本 App 需要：
-
-1. 主 App 与广播扩展（`com.wuru.screentranslator.broadcast`）各自匹配的**显式 App ID 描述文件**（扩展不能使用通配描述文件）；
-2. 两个描述文件均包含 `com.apple.security.application-groups` 并允许 `group.com.wuru.screentranslator`；
-3. 同一 Team ID。
-
-**买来的全能签共享证书通常只带通配或固定描述文件，大概率签不过实时版**；签不过的表现是安装报错、App 闪退或广播扩展无法加载/小窗无译文。检查证书描述文件的方法见安装文档第二节。
+- v0.1.0 已由用户实测：这张共享证书可签名、安装、打开，系统录屏中可看到广播扩展。
+- v0.1.1 根据签后 entitlements，将代码读取的 App Group 改为证书实际下发的 `group.816bdd632d906e04.5`，两个 entitlements 文件、主 App 和广播扩展代码保持一致。
+- Bundle ID 不变；本版签名、安装和共享容器是否恢复，仍需用户重新实测。
 
 ## 真机验收范围
 

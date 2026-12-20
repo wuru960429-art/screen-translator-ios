@@ -2,33 +2,35 @@
 
 > 本说明按「全能签 + 买来的付费共享证书」编写。签名能否成功取决于证书描述文件是否带 App Group 和扩展 App ID，风险见文末。
 
+> v0.1.1 已按这张共享证书实际下发的 App Group 改为 `group.816bdd632d906e04.5`。如果已经装过 v0.1.0，建议先用本版重新签名安装；Bundle ID 未变。
+
 ## 一、下载文件
 
 在 Release 页面下载：
 
-1. `ScreenTranslator-0.1.0-unsigned.ipa`
-2. `ScreenTranslator-0.1.0-unsigned.ipa.sha256`
+1. `ScreenTranslator-0.1.1-unsigned.ipa`
+2. `ScreenTranslator-0.1.1-unsigned.ipa.sha256`
 3. `IPA_STRUCTURE.md`、`build.log`（可选，供核对）
 
-核对哈希（手机可用 a-Shell mini：`sha256sum ScreenTranslator-0.1.0-unsigned.ipa`，或电脑 `shasum -a 256`），结果应与 `.sha256` 文件里第一列一致。
+核对哈希（手机可用 a-Shell mini：`sha256sum ScreenTranslator-0.1.1-unsigned.ipa`，或电脑 `shasum -a 256`），结果应与 `.sha256` 文件里第一列一致。
 
 ## 二、先用 2 分钟检查全能签证书（强烈建议）
 
 打开全能签 → 找到你买的那张共享证书 → 打开证书详情/描述文件（不同版本可能叫「描述文件」「mobileprovision」「证书信息」），找下面两项：
 
-1. `application-identifier`：如果值是 `TEAMID.*` 这种带 `*` 的，说明是通配描述文件。**带 `*` 基本签不了本 App 的广播扩展**（扩展必须用显式 App ID）。
-2. Entitlements 里有没有 `com.apple.security.application-groups`：没有这一项，就没有 App Group，广播扩展写不进画面，主 App 也读不到，实时翻译不会工作。即使有这一项，也要允许 `group.com.wuru.screentranslator`（或能由签名工具改成自己的组名）。
+1. `application-identifier`：核对签名后是否与主 App/扩展的 Bundle ID 一致。注意：这张共享证书在 v0.1.0 上虽然描述文件 ID 与我们的 Bundle ID 不同，但用户已实测能安装、打开并注册扩展，所以本版暂不修改 Bundle ID。
+2. Entitlements 里有没有 `com.apple.security.application-groups`：没有这一项，就没有 App Group，广播扩展写不进画面，主 App 也读不到，实时翻译不会工作。即使有这一项，也要允许 `group.816bdd632d906e04.5`（或能由签名工具改成自己的组名）。
 
 如果全能签看不到描述文件详情，直接问证书卖家两句话：
 
-> 这张证书能不能给两个显式 Bundle ID（`com.wuru.screentranslator` 和 `com.wuru.screentranslator.broadcast`）分别出描述文件，并在两个描述文件里开通 App Group `group.com.wuru.screentranslator`？
+> 这张证书能不能给两个显式 Bundle ID（`com.wuru.screentranslator` 和 `com.wuru.screentranslator.broadcast`）分别出描述文件，并在两个描述文件里开通 App Group `group.816bdd632d906e04.5`？
 
-卖家回答「不行/只有通配」的话，这张证书签不出可用的实时版，请直接看文末「签不过怎么办」。
+这张证书已经实测能装 v0.1.0；本版主要解决签名后 App Group 被改写导致「共享容器不可用」的问题。若换成其他证书，组名可能不同，需要按实际 entitlements 再适配。
 
 ## 三、全能签签名安装
 
 1. 把 IPA 保存到 iPhone「文件」App 或下载目录。
-2. 打开全能签 → 导入 IPA（选择「文件」里的 `ScreenTranslator-0.1.0-unsigned.ipa`）。
+2. 打开全能签 → 导入 IPA（选择「文件」里的 `ScreenTranslator-0.1.1-unsigned.ipa`）。
 3. 在签名界面选择你买的那张共享证书。
 4. 点「签名」/「开始签名」。留意是否提示：
    - 扩展/PlugIns 也需要签名（`LingjingBroadcast.appex`）；
