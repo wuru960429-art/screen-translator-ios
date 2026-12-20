@@ -13,7 +13,7 @@ PAYLOAD = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "dist/Payload").res
 APP = PAYLOAD / "Lingjing.app"
 APP_ID = "com.wuru.screentranslator"
 EXT_ID = APP_ID + ".broadcast"
-GROUP = "group." + APP_ID
+GROUP = "group.816bdd632d906e04.5"
 DISPLAY_NAME = "屏幕翻译"
 EXT_DISPLAY_NAME = "屏幕翻译录制"
 REPORT = ROOT / "dist" / "IPA_STRUCTURE.md"
@@ -62,8 +62,10 @@ def main():
            str(app_info.get("MinimumOSVersion")))
     record("audio" in (app_info.get("UIBackgroundModes") or []), "主 App 后台音频模式已声明",
            str(app_info.get("UIBackgroundModes")))
-    record(app_info.get("CFBundleShortVersionString") == os.environ.get("VERSION", "0.1.0"),
+    record(app_info.get("CFBundleShortVersionString") == os.environ.get("VERSION", "0.1.1"),
            "版本号一致", str(app_info.get("CFBundleShortVersionString")))
+    record(app_info.get("CFBundleVersion") == os.environ.get("BUILD_NUMBER", "2"),
+           "构建号一致", str(app_info.get("CFBundleVersion")))
 
     app_exe = APP / app_info.get("CFBundleExecutable", "Lingjing")
     record(app_exe.is_file(), "主 App 可执行文件存在", app_exe.name)
