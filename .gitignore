@@ -1,0 +1,8 @@
+upstream/
+upstream.tar.gz
+dist/
+build.log
+ScreenTranslator-*-unsigned.ipa
+ScreenTranslator-*-unsigned.ipa.sha256
+DerivedData/
+.DS_Store
