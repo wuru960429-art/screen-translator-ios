@@ -3,7 +3,7 @@ import ReplayKit
 import AVKit
 import CoreImage
 
-let sharedGroup = "group.com.wuru.screentranslator"
+let sharedGroup = "group.816bdd632d906e04.5"
 // ReplayKit includes the system PiP in the captured picture on this device.
 // AVKit exposes no PiP window coordinates, so a green frame in our video is
 // located in captured frames and excluded from OCR and the next PiP frame.
