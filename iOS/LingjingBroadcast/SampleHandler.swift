@@ -11,7 +11,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var lastPreview = Date.distantPast
     private var lastOCRFrame = Date.distantPast
-    private let group = "group.816bdd632d906e04.5"
+    private let group = "group.com.wuru.screentranslator"
     private var voiceMode = false
     private var lastModeCheck = Date.distantPast
     private var lastStateRefresh = Date.distantPast
