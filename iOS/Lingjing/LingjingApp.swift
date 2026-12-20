@@ -898,7 +898,7 @@ extension View {
         // reported separately from Apple's language-pack availability; never clear
         // a valid ML Kit language merely because Apple says its pair is unavailable.
         if MLKitEngine.preferFast {
-            let supported = Set(AppLanguage.targets.filter { MLKitEngine.language($0.code) != nil })
+            let supported = Set(AppLanguage.targets.filter { language in language.code.map { MLKitEngine.language($0) != nil } ?? false })
             guard current == revision, !Task.isCancelled else { return }
             sources = supported
             targets = supported
