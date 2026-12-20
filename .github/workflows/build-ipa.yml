@@ -8,7 +8,7 @@ permissions:
 env:
   UPSTREAM_REPO: 91vrvd/qingyi
   UPSTREAM_SHA: 9a4994e1e844e7c03797e8cce24f101be4dac0fb
-  VERSION: 0.1.1
+  VERSION: 0.1.2
 jobs:
   build:
     runs-on: macos-26
@@ -38,7 +38,7 @@ jobs:
           rm -rf dist build.log
           mkdir -p dist
           xcodebuild -resolvePackageDependencies -project iOS/Lingjing.xcodeproj -scheme Lingjing -derivedDataPath "$RUNNER_TEMP/DerivedData" 2>&1 | tee build.log
-          xcodebuild clean build -project iOS/Lingjing.xcodeproj -scheme Lingjing -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION=2 2>&1 | tee -a build.log
+          xcodebuild clean build -project iOS/Lingjing.xcodeproj -scheme Lingjing -configuration Release -sdk iphoneos -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" MARKETING_VERSION="${VERSION}" CURRENT_PROJECT_VERSION=3 2>&1 | tee -a build.log
       - name: 打包 IPA 并检查结构
         run: |
           set -euo pipefail
@@ -47,7 +47,7 @@ jobs:
           rm -rf dist/Payload
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
-          VERSION="${VERSION}" BUILD_NUMBER=2 python3 scripts/inspect_ipa.py dist/Payload
+          VERSION="${VERSION}" BUILD_NUMBER=3 python3 scripts/inspect_ipa.py dist/Payload
           (cd dist && COPYFILE_DISABLE=1 zip -qry "../ScreenTranslator-${VERSION}-unsigned.ipa" Payload)
           shasum -a 256 "ScreenTranslator-${VERSION}-unsigned.ipa" | tee "ScreenTranslator-${VERSION}-unsigned.ipa.sha256"
           unzip -l "ScreenTranslator-${VERSION}-unsigned.ipa" | head -80
