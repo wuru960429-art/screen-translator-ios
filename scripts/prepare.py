@@ -6,7 +6,7 @@
 改造内容:
 - 删除 LingjingShare / LingjingWidget 两个 target 及目录
 - 主包名 com.liu.lingjing.translate -> com.wuru.screentranslator
-- App Group group.com.liu.lingjing.translate -> group.com.wuru.screentranslator
+- App Group group.com.liu.lingjing.translate -> group.816bdd632d906e04.5
 - 广播扩展 preferredExtension -> com.wuru.screentranslator.broadcast
 - 显示名 / 界面品牌 -> 屏幕翻译
 """
@@ -22,7 +22,7 @@ OLD_BUNDLE = "com.liu.lingjing.translate"
 APP_BUNDLE = "com.wuru.screentranslator"
 OLD_PREFIX = "com.liu.lingjing"
 NEW_PREFIX = "com.wuru.screentranslator"
-GROUP = "group." + APP_BUNDLE
+GROUP = "group.816bdd632d906e04.5"
 
 REMOVED_IDS = [
     # PBXBuildFile (Share/Widget sources/resources/embed)
@@ -96,6 +96,9 @@ def main() -> int:
             continue
         s = s.replace(OLD_BUNDLE, APP_BUNDLE)
         s = s.replace(OLD_PREFIX, NEW_PREFIX)
+        s = s.replace("group." + APP_BUNDLE, GROUP)
+        s = s.replace("CURRENT_PROJECT_VERSION = 1;", "CURRENT_PROJECT_VERSION = 2;")
+        s = s.replace("MARKETING_VERSION = 0.1;", "MARKETING_VERSION = 0.1.1;")
         # 品牌文案（先长后短，避免“屏幕翻译翻译”）
         s = s.replace("青译翻译", "屏幕翻译")
         s = s.replace("青译屏幕采集", "屏幕翻译录制")
