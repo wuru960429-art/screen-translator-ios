@@ -1,0 +1,8 @@
+屏幕翻译（Screen Translator）
+Copyright (c) 2026 wuru960429-art 修改版
+
+本项目基于 91vrvd/qingyi（青译翻译）修改：
+  https://github.com/91vrvd/qingyi
+Copyright (c) 2026 91vrvd，MIT License，完整许可见 LICENSE。
+修改内容：改包名与 App Group、删除分享扩展与小组件、中文显示名与品牌、
+新增 GitHub Actions 构建与 IPA 检查脚本、中文安装/验收说明。
