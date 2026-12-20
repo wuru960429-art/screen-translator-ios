@@ -127,6 +127,7 @@ struct GlassTabBar: View {
     private let voiceTicker = Timer.publish(every: 0.10, on: .main, in: .common).autoconnect()
 
     init() {
+        qyLog("app launched version=0.1.2 build=3")
         LingjingShortcuts.updateAppShortcutParameters()
         // Existing installations have already been set up; don't interrupt them.
         if UserDefaults.standard.bool(forKey: "nativeThemeDefault20261101"),
@@ -201,7 +202,7 @@ struct GlassTabBar: View {
                         }.buttonStyle(.plain)
                     }
                 }
-                .sheet(isPresented: $settings) { SettingsView(voice: voice, lens: lens) }
+                .sheet(isPresented: $settings) { SettingsView(screen: screen, voice: voice, lens: lens) }
                 .onAppear {
                     voice.load()
                     guard !didApplyInitialLanguages else { return }
@@ -336,6 +337,7 @@ private struct InitialLanguageSetup: View {
 }
 
 struct SettingsView: View {
+    @ObservedObject var screen: ScreenModel
     @ObservedObject var voice: VoiceModel
     @ObservedObject var lens: LensModel
     @Environment(\.dismiss) private var dismiss
@@ -458,6 +460,11 @@ struct SettingsView: View {
                         cacheMessage = "已清空临时屏幕画面"
                     } label: {
                         Label("清空临时屏幕画面", systemImage: "photo.badge.minus")
+                    }
+                    NavigationLink {
+                        ScreenDiagnosticsView(model: screen)
+                    } label: {
+                        Label("诊断日志", systemImage: "stethoscope")
                     }
                     NavigationLink {
                         Form {

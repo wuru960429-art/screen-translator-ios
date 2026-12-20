@@ -9,12 +9,14 @@ let sharedGroup = "group.816bdd632d906e04.5"
 // located in captured frames and excluded from OCR and the next PiP frame.
 private let broadcastStoppedNotification = "com.wuru.screentranslator.broadcastStopped"
 
-/// Timing log shown in Xcode's console (filter "[QY]"). No screen text is logged.
+/// Release builds also persist privacy-safe timing events in the App Group.
+/// No recognised screen text or translated content is written to the log.
 func qyLog(_ message: String) {
     #if DEBUG
     let stamp = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
     print("[QY] \(stamp) \(message)")
     #endif
+    DiagnosticLog.write(message)
 }
 
 enum TranslationScope: String, CaseIterable, Identifiable {
@@ -345,6 +347,15 @@ struct ScreenStatusHero: View {
     private var generation = 0
     private var resultSignature = ""
     private var processingOCR = false
+    private var recognitionTask: Task<Void, Never>?
+    private var recognitionSequence = 0
+    private var recognitionStartedAt = Date.distantPast
+    private var lastOCRRecoveryAt = Date.distantPast
+    private var lastFrameRecoveryAt = Date.distantPast
+    private var lastPreviewRecoveryAt = Date.distantPast
+    private var previewStartedAt = Date.distantPast
+    private var previewSequence = 0
+    @Published private(set) var lastError = ""
     private var translationTask: Task<Void, Never>?
     private var translationRenderTask: Task<Void, Never>?
     private var translationSequence = 0
@@ -421,6 +432,20 @@ struct ScreenStatusHero: View {
         return value > 0 ? min(value, 40) : 30
     }
     let pip = SubtitlePiP()
+    private var pollTask: Task<Void, Never>?
+
+    /// Poll from the model rather than a SwiftUI view: removing the screen tab or
+    /// backgrounding that view must not silently stop frame/OCR watchdogs.
+    func startPolling() {
+        guard pollTask == nil else { return }
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.poll()
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
 
     init() {
         MLKitEngine.install()
@@ -444,6 +469,7 @@ struct ScreenStatusHero: View {
             let model = Unmanaged<ScreenModel>.fromOpaque(observer).takeUnretainedValue()
             Task { @MainActor in model.poll() }
         }, broadcastStoppedNotification as CFString, nil, .deliverImmediately)
+        startPolling()
     }
 
     /// Load the OCR and translation models while the user is still choosing to
@@ -502,7 +528,7 @@ struct ScreenStatusHero: View {
         failedTranslationKey = ""
         forceOCR = true
         ocrReferenceProfile = []
-        pip.overlayEstimate = .still
+        pip.invalidateOverlaySource()
         status = active ? "范围已切换，正在重新识别" : "准备就绪"
         if let latest { pip.show(image: latest, blocks: []) }
     }
@@ -522,7 +548,7 @@ struct ScreenStatusHero: View {
             resultSignature = ""
             forceOCR = true
             ocrReferenceProfile = []
-            pip.overlayEstimate = .still
+            pip.invalidateOverlaySource()
             status = active ? "区域已更新，正在重新识别" : "准备就绪"
             if let latest { pip.show(image: latest, blocks: []) }
         }
@@ -590,6 +616,9 @@ struct ScreenStatusHero: View {
            let modified = try? frame.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
            modified > lastFrameModified {
             loadingPreview = true
+            previewStartedAt = Date()
+            previewSequence += 1
+            let previewTicket = previewSequence
             lastFrameModified = modified
             let expected = generation
             // Both display modes carry the corner marks, so the PiP's own
@@ -628,12 +657,12 @@ struct ScreenStatusHero: View {
                         : ScrollProfile.estimate(from: reference, to: ScrollProfile.make(image))
                     return (image, region, mismatch, estimate, Int(Date().timeIntervalSince(started) * 1000))
                 }.value
-                guard let self else { return }
+                guard let self, self.previewSequence == previewTicket else { return }
                 self.loadingPreview = false
+                self.lastFrameRecoveryAt = .distantPast
                 guard self.generation == expected, let (image, region, mismatch, estimate, estimateMs) = result else { return }
                 // Ignore an estimate made against a reference that a newer OCR replaced.
                 if let estimate, referenceGeneration == self.ocrReferenceVersion, !self.ocrReferenceProfile.isEmpty {
-                    self.pip.overlayEstimate = estimate
                     self.lastScrollEstimateMs = estimateMs
                     if estimate.shift == nil { self.scrollFramesUnknown += 1 }
                     else if estimate.shift != 0 { self.scrollFramesTracked += 1 }
@@ -657,14 +686,20 @@ struct ScreenStatusHero: View {
                         }
                     }
                     if let region {
+                        if self.pip.selfPiPRegion == nil {
+                            qyLog("pip region located: \(region)")
+                        }
                         self.pip.selfPiPRegion = region
                         self.lastPiPFound = Date()
                         self.pipMismatchSince = nil
-                    } else if Date().timeIntervalSince(self.lastPiPFound) > 2 {
-                        // Keep covering the last known PiP spot through short
-                        // misses (PiP controls dimming the marks, a blurred or
-                        // tiny frame). Clearing it after 0.25 s let the
-                        // PiP-inside-PiP flash back whenever one frame missed.
+                    } else if Date().timeIntervalSince(self.lastPiPFound) > 1 {
+                        // A missing region must never leave an unmasked recursive
+                        // mirror. show() substitutes a locator-only placeholder
+                        // while selfPiPRegion is nil, then resumes on a fresh lock.
+                        if self.pip.selfPiPRegion != nil {
+                            qyLog("pip region lock lost; recursive image masked")
+                            self.lastError = "画中画定位暂时丢失，已遮住递归画面并等待重新定位"
+                        }
                         self.pip.selfPiPRegion = nil
                     }
                 }
@@ -728,14 +763,80 @@ struct ScreenStatusHero: View {
             try? text.write(to: folder.appendingPathComponent("pip-region.txt"), atomically: true, encoding: .utf8)
         }
         if active {
-            if Date().timeIntervalSince(lastFrameModified) > 5 {
-                status = "等待屏幕画面更新；可在系统面板检查共享状态"
+            let frameAge = (try? frame.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                .map { Date().timeIntervalSince($0) } ?? .infinity
+            let stateAge = (try? folder.appendingPathComponent("capture.state")
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                .map { Date().timeIntervalSince($0) } ?? .infinity
+            if frameAge > 4 {
+                status = stateAge > 4
+                    ? "广播扩展已停止写帧；请停止后重新开始屏幕共享"
+                    : "画面超过 4 秒未更新，正在自动恢复"
+                if Date().timeIntervalSince(lastFrameRecoveryAt) > 8 {
+                    recoverFromFrameStall(frameAge: frameAge, stateAge: stateAge)
+                }
+            }
+            if loadingPreview, Date().timeIntervalSince(previewStartedAt) > 4,
+               Date().timeIntervalSince(lastPreviewRecoveryAt) > 4 {
+                lastPreviewRecoveryAt = Date()
+                previewSequence += 1
+                loadingPreview = false
+                lastFrameModified = .distantPast
+                lastError = "预览帧解码超过 4 秒，已丢弃并重新读取"
+                qyLog("preview watchdog reset")
+            }
+            if processingOCR, Date().timeIntervalSince(recognitionStartedAt) > 4,
+               Date().timeIntervalSince(lastOCRRecoveryAt) > 4 {
+                resetRecognitionAfterTimeout()
             }
             pip.ensureStarted()
         }
     }
 
+    private func resetRecognitionAfterTimeout() {
+        lastOCRRecoveryAt = Date()
+        recognitionSequence += 1
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        processingOCR = false
+        forceOCR = true
+        lastOCRFrameModified = .distantPast
+        lastError = "OCR 超过 4 秒未完成，已取消旧任务并等待最新帧重试"
+        qyLog("OCR watchdog reset after 4s")
+    }
+
+    private func recoverFromFrameStall(frameAge: Double, stateAge: Double) {
+        lastFrameRecoveryAt = Date()
+        qyLog("frame watchdog: age=\(Int(frameAge * 1000))ms stateAge=\(Int(stateAge * 1000))ms")
+        lastError = "画面帧超过 4 秒未更新；已清空旧译文并重置识别/渲染，若持续请重新开始屏幕共享"
+        generation += 1
+        previewSequence += 1
+        loadingPreview = false
+        recognitionSequence += 1
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        processingOCR = false
+        translationRenderTask?.cancel()
+        translationRenderTask = nil
+        translationTask?.cancel()
+        translationSequence += 1
+        translationTask = nil
+        pendingPageTexts = nil
+        blocks = []
+        original = ""
+        translated = ""
+        latest = nil
+        pip.invalidateOverlaySource()
+        pip.placeholderText = "画面已中断，等待新帧；若持续请重新开始屏幕共享"
+        pip.show(image: nil, blocks: [])
+        pip.recoverRenderer(reason: "frame watchdog")
+    }
+
     private func endSession(reason: String) {
+        recognitionSequence += 1
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        processingOCR = false
         translationRenderTask?.cancel()
         translationRenderTask = nil
         translationTask?.cancel()
@@ -751,7 +852,7 @@ struct ScreenStatusHero: View {
         ocrReferenceProfile = []
         inFlightTexts = []
         pipPrestarted = false
-        pip.overlayEstimate = .still
+        pip.invalidateOverlaySource()
         pip.stop()
         pip.selfPiPRegion = nil
         pip.showsLocatorMarks = true
@@ -770,6 +871,10 @@ struct ScreenStatusHero: View {
 
     private func startRecognition(_ image: UIImage) {
         processingOCR = true
+        recognitionStartedAt = Date()
+        recognitionSequence += 1
+        let recognitionTicket = recognitionSequence
+        qyLog("ocr start frameAge=\(lastOCRFrameAgeMs)ms")
         let started = Date()
         let expected = generation
         let ownPiPRegion = pip.isActuallyActive ? pip.selfPiPRegion : nil
@@ -779,7 +884,7 @@ struct ScreenStatusHero: View {
         // so completeness is kept while CPU/heat drop on static pages.
         let previousSignature = (forceOCR || Date().timeIntervalSince(lastOCRRanAt) > 6) ? [] : lastOCRSignature
         if translationTask == nil { status = "正在识别" }
-        Task { @MainActor [weak self] in
+        recognitionTask = Task { @MainActor [weak self] in
             do {
                 let outcome = try await Task.detached(priority: .userInitiated) { () -> ([TextBlock], [UInt8], [UInt8])? in
                   try autoreleasepool {
@@ -799,8 +904,9 @@ struct ScreenStatusHero: View {
                             ScrollProfile.make(image))
                   }
                 }.value
-                guard let self else { return }
+                guard let self, self.recognitionSequence == recognitionTicket else { return }
                 self.processingOCR = false
+                self.recognitionTask = nil
                 guard self.active, self.generation == expected else { return }
                 guard let (found, signature, profile) = outcome else {
                     self.ocrFramesSkippedStatic += 1
@@ -819,11 +925,14 @@ struct ScreenStatusHero: View {
                 // New block coordinates belong to this OCR frame: reset tracking.
                 self.ocrReferenceProfile = profile
                 self.ocrReferenceVersion += 1
-                self.pip.overlayEstimate = .still
+                self.pip.updateOverlaySource(signature: signature, version: self.ocrReferenceVersion)
                 self.acceptRecognition(found)
             } catch {
-                guard let self else { return }
+                guard let self, self.recognitionSequence == recognitionTicket else { return }
                 self.processingOCR = false
+                self.recognitionTask = nil
+                self.lastError = "OCR 失败：\(error.localizedDescription)"
+                qyLog("OCR failed: \(error.localizedDescription)")
                 if self.active { self.status = "识别失败：\(error.localizedDescription)" }
             }
         }
@@ -962,6 +1071,38 @@ struct ScreenStatusHero: View {
         translated = blocks.map { $0.translated.isEmpty ? $0.original : $0.translated }.joined(separator: "\n")
     }
 
+    func diagnosticSnapshot() -> String {
+        let formatter = ISO8601DateFormatter()
+        func fileInfo(_ name: String, in folder: URL) -> String {
+            let url = folder.appendingPathComponent(name)
+            guard let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
+                return "不存在"
+            }
+            return "\(formatter.string(from: modified)) · \(String(format: "%.1f", Date().timeIntervalSince(modified))) 秒前"
+        }
+        let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup)
+        let state = folder.flatMap { try? String(contentsOf: $0.appendingPathComponent("capture.state"), encoding: .utf8) } ?? "无法读取"
+        return """
+        App 版本：0.1.2 (3)
+        当前状态：\(status)
+        capture.state：\(state)
+        frame.jpg：\(folder.map { fileInfo("frame.jpg", in: $0) } ?? "共享容器不可用")
+        ocr-frame.jpg：\(folder.map { fileInfo("ocr-frame.jpg", in: $0) } ?? "共享容器不可用")
+        正在读取预览：\(loadingPreview)（\(String(format: "%.1f", Date().timeIntervalSince(previewStartedAt))) 秒）
+        正在 OCR：\(processingOCR)（\(String(format: "%.1f", Date().timeIntervalSince(recognitionStartedAt))) 秒）
+        最近 OCR：\(blocks.count) 块 · \(lastOCRDurationMs) ms · \(formatter.string(from: lastOCRRanAt))
+        OCR 计数：看到 \(ocrFramesSeen) / 完成 \(ocrFramesProcessed) / 忙丢弃 \(ocrFramesDroppedBusy) / 静态跳过 \(ocrFramesSkippedStatic)
+        画中画：\(pip.state) · 实际活跃 \(pip.isActuallyActive) · 定位区域 \(pip.selfPiPRegion.map(String.init(describing:)) ?? "空")
+        译文与当前帧匹配：\(pip.lastOverlayMatchedSource)
+        渲染器状态：\(pip.rendererDiagnostic)
+        上次错误：\(lastError.isEmpty ? "无" : lastError)
+        """
+    }
+
+    func diagnosticReport() -> String {
+        diagnosticSnapshot() + "\n\n===== 滚动诊断日志 =====\n" + DiagnosticLog.readAll()
+    }
+
     private func writeDebugTrace(captureState: String) {
         #if DEBUG
         guard Date().timeIntervalSince(lastDebugTrace) >= 1 else { return }
@@ -1009,7 +1150,6 @@ struct ScreenHome: View {
     @State private var pickerTrigger = 0
     @AppStorage("screenStartGuideHidden") private var guideHidden = false
     @State private var showMistHelp = false
-    private let ticker = Timer.publish(every: 0.06, on: .main, in: .common).autoconnect()
 
     private func startTapped() {
         if guideHidden { openSystemPicker() } else { showGuide = true }
@@ -1167,7 +1307,6 @@ struct ScreenHome: View {
                 model.prewarmPipeline()
             }
         }
-        .onReceive(ticker) { _ in model.poll() }
         .fullScreenCover(isPresented: $showFrozen) { LensView(model: lens, onClose: { showFrozen = false }) }
         .onReceive(NotificationCenter.default.publisher(for: .init("QingyiLanguagePacksChanged"))) { _ in model.languagePairChanged() }
         .sheet(isPresented: $showScope) { ScreenScopeSheet(model: model) }
@@ -1651,7 +1790,13 @@ final class SampleVideoView: UIView {
     private var topOverlay: CIImage?
     private var bottomOverlay: CIImage?
     /// Scroll movement since the OCR frame whose coordinates the blocks use.
-    var overlayEstimate = ScrollEstimate.still
+    /// Only the OCR frame that produced the current blocks may show those blocks.
+    /// A newer/different preview displays the original pixels until OCR catches up.
+    private var overlaySourceSignature: [UInt8] = []
+    private(set) var overlaySourceVersion = 0
+    private(set) var lastOverlayMatchedSource = false
+    private var rendererNotReadySince: Date?
+    private var lastRendererRecovery = Date.distantPast
     var placeholderText = "等待屏幕共享"
     private var audioActive = false
     private var audioWarming = false
@@ -1776,12 +1921,50 @@ final class SampleVideoView: UIView {
         controller?.invalidatePlaybackState()
     }
 
+    var rendererDiagnostic: String {
+        let renderer = view.displayLayer.sampleBufferRenderer
+        return "status=\(renderer.status.rawValue) ready=\(renderer.isReadyForMoreMediaData)"
+    }
+
+    func updateOverlaySource(signature: [UInt8], version: Int) {
+        overlaySourceSignature = signature
+        overlaySourceVersion = version
+        lastOverlayMatchedSource = false
+        overlaySignature = ""
+    }
+
+    func invalidateOverlaySource() {
+        overlaySourceSignature = []
+        overlaySourceVersion += 1
+        lastOverlayMatchedSource = false
+        overlaySignature = ""
+    }
+
+    func recoverRenderer(reason: String) {
+        guard Date().timeIntervalSince(lastRendererRecovery) > 1 else { return }
+        lastRendererRecovery = Date()
+        qyLog("renderer recovery: \(reason)")
+        view.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        pixelPool = nil
+        videoFormat = nil
+        overlaySignature = ""
+        rendererNotReadySince = nil
+    }
+
     func show(image: UIImage?, blocks: [TextBlock]) {
         if closing { return }
         configureIfNeeded()
         let renderer = view.displayLayer.sampleBufferRenderer
-        if renderer.status == .failed { renderer.flush() }
-        if controller?.isPictureInPictureActive == true && !renderer.isReadyForMoreMediaData { return }
+        if renderer.status == .failed {
+            recoverRenderer(reason: "failed: \(renderer.error?.localizedDescription ?? "未知错误")")
+        }
+        if controller?.isPictureInPictureActive == true && !renderer.isReadyForMoreMediaData {
+            if rendererNotReadySince == nil { rendererNotReadySince = Date() }
+            if Date().timeIntervalSince(rendererNotReadySince ?? Date()) < 0.75 { return }
+            recoverRenderer(reason: "not ready for 0.75s; flushing stale queued frames")
+        } else {
+            rendererNotReadySince = nil
+        }
         let size = outputSize(for: image?.size ?? CGSize(width: 360, height: 780))
         if videoSize != size {
             renderer.flush()
@@ -1828,58 +2011,41 @@ final class SampleVideoView: UIView {
                 return mapped
             }
             let translatedBlocks = visibleBlocks.filter { !$0.translated.isEmpty && $0.translated != $0.original }
-            let key = "\(image.size.width)x\(image.size.height)|\(size)|\(region)|"
+            let key = "\(overlaySourceVersion)|\(image.size.width)x\(image.size.height)|\(size)|\(region)|"
                 + translatedBlocks.map { "\($0.box):\(String(reflecting: $0.original)):\(String(reflecting: $0.translated))" }.joined(separator: "|")
-            let estimate = overlayEstimate
-            // Only move translations when the estimate is confident; when unsure,
-            // keep the previous behaviour (show them where OCR found them).
-            let confidentShift = estimate.shift ?? 0
-            let scrolled = confidentShift != 0
-            // Background colours are resampled from the current frame, which is only
-            // valid while the page sits where the OCR frame saw it.
-            let needsBackgroundRefresh = !scrolled && !translatedBlocks.isEmpty
+            // The previous implementation used `estimate.shift ?? 0`: an unknown
+            // page change therefore became "still" and stale blocks were redrawn.
+            // Do not guess any scroll offset. Only an exact signature match with
+            // the OCR source frame may reuse blocks; all other frames show original.
+            let exclusion = isActuallyActive ? selfPiPRegion : nil
+            let matchesOverlaySource = !overlaySourceSignature.isEmpty
+                && FrameSignature.isSame(FrameSignature.make(image), overlaySourceSignature, excluding: exclusion)
+            lastOverlayMatchedSource = matchesOverlaySource
+            let needsBackgroundRefresh = matchesOverlaySource && !translatedBlocks.isEmpty
                 && Date().timeIntervalSince(overlayDrawnAt) >= 3
-            if key != overlaySignature || needsBackgroundRefresh {
-                overlaySignature = key
-                overlayDrawnAt = Date()
-                // Blocks are split by where they sat on the full screen: sticky
-                // headers / toolbars stay put while the page body scrolls.
-                func screenTop(_ block: TextBlock) -> CGFloat {
-                    region.minY + (1 - block.box.midY) * region.height
+            if matchesOverlaySource {
+                if key != overlaySignature || needsBackgroundRefresh {
+                    overlaySignature = key
+                    overlayDrawnAt = Date()
+                    overlay = makeOverlay(blocks: visibleBlocks, imageRect: imageRect,
+                                          canvas: size, sourceImage: image, sourceRegion: region)
+                    topOverlay = nil
+                    bottomOverlay = nil
                 }
-                let top = visibleBlocks.filter { screenTop($0) < ScrollProfile.bandTop }
-                let bottom = visibleBlocks.filter { screenTop($0) > ScrollProfile.bandBottom }
-                let body = visibleBlocks.filter {
-                    let y = screenTop($0)
-                    return y >= ScrollProfile.bandTop && y <= ScrollProfile.bandBottom
-                }
-                overlay = makeOverlay(blocks: body, imageRect: imageRect,
-                                      canvas: size, sourceImage: image, sourceRegion: region)
-                topOverlay = makeOverlay(blocks: top, imageRect: imageRect,
-                                         canvas: size, sourceImage: image, sourceRegion: region)
-                bottomOverlay = makeOverlay(blocks: bottom, imageRect: imageRect,
-                                            canvas: size, sourceImage: image, sourceRegion: region)
+            } else {
+                // Force a rebuild if a later frame matches this OCR source again.
+                overlaySignature = ""
             }
             var layered = frame
-            if let overlay, !scrolled {
+            if matchesOverlaySource, let overlay {
                 layered = overlay.composited(over: layered)
-            } else if let overlay {
-                let shift = confidentShift
-                // CI y grows upwards: content that moved up moves the overlay up.
-                let fullHeight = imageRect.height / max(0.001, region.height)
-                let bandMinY = imageRect.minY + (ScrollProfile.bandTop - region.minY) / region.height * imageRect.height
-                let bandMaxY = imageRect.minY + (ScrollProfile.bandBottom - region.minY) / region.height * imageRect.height
-                let bandRect = CGRect(x: imageRect.minX, y: size.height - bandMaxY,
-                                      width: imageRect.width, height: bandMaxY - bandMinY)
-                    .intersection(CGRect(x: imageRect.minX, y: size.height - imageRect.maxY,
-                                         width: imageRect.width, height: imageRect.height))
-                let moved = shift == 0 ? overlay
-                    : overlay.transformed(by: CGAffineTransform(translationX: 0, y: shift * fullHeight))
-                if !bandRect.isNull { layered = moved.cropped(to: bandRect).composited(over: layered) }
             }
-            if let topOverlay { layered = topOverlay.composited(over: layered) }
-            if let bottomOverlay { layered = bottomOverlay.composited(over: layered) }
             var translatedFrame = layered.composited(over: background)
+            if isActuallyActive && selfPiPRegion == nil {
+                // AVKit exposes no PiP coordinates. Until the markers are found,
+                // never feed the recursive mirror back into the PiP window.
+                translatedFrame = background
+            }
             if isActuallyActive, let selfPiPRegion {
                 let masked = selfPiPRegion.intersection(region)
                 if !masked.isNull, masked.width > 0, masked.height > 0 {
@@ -2393,8 +2559,10 @@ private enum PiPRegionDetector {
             let green = Int(bytes[offset + 1])
             let blue = Int(bytes[offset + 2])
             // Also matches the marks while the PiP controls dim the video.
-            return green >= 34 && green - red >= 16 && green - blue >= 10
-                && red < 200 && blue < 200
+            // JPEG/downscaling and PiP controls can weaken the green channel.
+            // The shape/aspect checks below reject unrelated green UI elements.
+            return green >= 25 && green - red >= 8 && green - blue >= 6
+                && red < 220 && blue < 220
         }
         var visited = [Bool](repeating: false, count: width * height)
         var marks: [Mark] = []
@@ -2422,15 +2590,15 @@ private enum PiPRegionDetector {
                 }
                 let markWidth = mark.maxX - mark.minX + 1
                 let markHeight = mark.maxY - mark.minY + 1
-                if mark.count >= 4 && mark.count <= 3600,
-                   (2...60).contains(markWidth), (2...60).contains(markHeight),
+                if mark.count >= 3 && mark.count <= 12000,
+                   (2...120).contains(markWidth), (2...120).contains(markHeight),
                    Double(max(markWidth, markHeight)) <= Double(min(markWidth, markHeight)) * 2.2 + 1,
                    Double(mark.count) / Double(markWidth * markHeight) >= 0.35 {
                     marks.append(mark)
                 }
             }
         }
-        guard marks.count >= 4 else { return nil }
+        guard marks.count >= 3 else { return nil }
         let layout = PiPMarkerLayout.metrics(for: videoSize)
         let sourceInset = Double(layout.inset + layout.side / 2)
         let sourceDX = Double(videoSize.width) - sourceInset * 2
@@ -2450,13 +2618,18 @@ private enum PiPRegionDetector {
                     guard ratio >= expectedRatio * 0.72 && ratio <= expectedRatio * 1.28 else { continue }
                     let scaleX = dx / sourceDX, scaleY = dy / sourceDY
                     guard scaleX / scaleY >= 0.72 && scaleX / scaleY <= 1.28 else { continue }
-                    guard let bottomRight = marks.first(where: {
+                    // Three visible corners are enough when the fourth is clipped
+                    // by a screen edge; the two orthogonal axes fix the rectangle.
+                    let cornerCounts = [topLeft.count, topRight.count, bottomLeft.count]
+                    let minCount = cornerCounts.min() ?? 0
+                    let maxCount = cornerCounts.max() ?? 0
+                    guard maxCount <= minCount * 5 else { continue }
+                    if let bottomRight = marks.first(where: {
                         abs($0.centerX - topRight.centerX) <= 7 &&
                         abs($0.centerY - bottomLeft.centerY) <= 7
-                    }) else { continue }
-                    let minCount = min(topLeft.count, topRight.count, bottomLeft.count, bottomRight.count)
-                    let maxCount = max(topLeft.count, topRight.count, bottomLeft.count, bottomRight.count)
-                    guard maxCount <= minCount * 5 else { continue }
+                    }) {
+                        guard bottomRight.count <= maxCount * 5 && maxCount <= bottomRight.count * 5 else { continue }
+                    }
                     let area = dx * dy
                     guard area > bestArea else { continue }
                     bestArea = area

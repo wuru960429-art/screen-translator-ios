@@ -1,8 +1,93 @@
 import Foundation
+import SwiftUI
 import Translation
 import Speech
 import AVKit
 import UIKit
+
+/// Small rolling, privacy-safe event log available in Release builds.
+/// Screen text and translations are deliberately excluded by callers.
+enum DiagnosticLog {
+    private static let queue = DispatchQueue(label: "com.wuru.screentranslator.diagnostics")
+    private static let maximumBytes = 128 * 1024
+    private static let formatter = ISO8601DateFormatter()
+
+    static func write(_ message: String) {
+        queue.async {
+            guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup) else { return }
+            let url = folder.appendingPathComponent("app-diagnostic.log")
+            let line = "\(formatter.string(from: Date())) \(message)\n"
+            guard let lineData = line.data(using: .utf8) else { return }
+            var data = (try? Data(contentsOf: url)) ?? Data()
+            data.append(lineData)
+            if data.count > maximumBytes {
+                data = data.suffix(maximumBytes * 3 / 4)
+                if let newline = data.firstIndex(of: 10) { data = data.suffix(from: data.index(after: newline)) }
+            }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func readAll() -> String {
+        queue.sync {
+            guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedGroup) else {
+                return "共享容器不可用，无法读取日志。"
+            }
+            let app = (try? String(contentsOf: folder.appendingPathComponent("app-diagnostic.log"), encoding: .utf8)) ?? "（暂无 App 日志）"
+            let broadcast = (try? String(contentsOf: folder.appendingPathComponent("broadcast-diagnostic.log"), encoding: .utf8)) ?? "（暂无广播扩展日志）"
+            return "--- App ---\n\(app)\n--- 广播扩展 ---\n\(broadcast)"
+        }
+    }
+}
+
+struct ScreenDiagnosticsView: View {
+    @ObservedObject var model: ScreenModel
+    @State private var snapshot = ""
+    @State private var log = ""
+    @State private var copied = false
+    @State private var sharing = false
+    private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Form {
+            Section("实时状态") {
+                Text(snapshot).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+            }
+            Section("操作") {
+                Button {
+                    UIPasteboard.general.string = model.diagnosticReport()
+                    copied = true
+                } label: { Label(copied ? "已复制状态与日志" : "一键复制状态与日志", systemImage: "doc.on.doc") }
+                Button { sharing = true } label: { Label("分享诊断日志", systemImage: "square.and.arrow.up") }
+                Text("日志只含时间、帧状态、耗时和错误，不记录识别出的屏幕文字或译文。最多保留约 128 KB App 日志和 64 KB 扩展日志。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("最近日志") {
+                Text(log).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+            }
+        }
+        .navigationTitle("诊断日志")
+        .onAppear(perform: refresh)
+        .onReceive(ticker) { _ in refresh() }
+        .sheet(isPresented: $sharing) {
+            DiagnosticShareSheet(text: model.diagnosticReport())
+        }
+    }
+
+    private func refresh() {
+        snapshot = model.diagnosticSnapshot()
+        let all = DiagnosticLog.readAll()
+        log = String(all.suffix(14000))
+    }
+}
+
+struct DiagnosticShareSheet: UIViewControllerRepresentable {
+    let text: String
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [text], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
 
 struct CapabilityReport: Codable {
     let testedAt: Date

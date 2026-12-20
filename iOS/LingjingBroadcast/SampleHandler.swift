@@ -5,6 +5,25 @@ import UIKit
 import ImageIO
 import AVFoundation
 
+private let broadcastLogQueue = DispatchQueue(label: "com.wuru.screentranslator.broadcast.diagnostics")
+
+/// Release-safe rolling log for the extension. It contains no screen text.
+private func broadcastLog(_ message: String) {
+    broadcastLogQueue.async {
+        guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.816bdd632d906e04.5") else { return }
+        let url = folder.appendingPathComponent("broadcast-diagnostic.log")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        guard let lineData = line.data(using: .utf8) else { return }
+        var data = (try? Data(contentsOf: url)) ?? Data()
+        data.append(lineData)
+        if data.count > 64 * 1024 {
+            data = data.suffix(48 * 1024)
+            if let newline = data.firstIndex(of: 10) { data = data.suffix(from: data.index(after: newline)) }
+        }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 /// ReplayKit extensions have a tight resource budget. Keep this process limited to
 /// frame transfer; Vision and Translation run in the host app during the PiP session.
 final class SampleHandler: RPBroadcastSampleHandler {
@@ -28,6 +47,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var pendingSettle = false
     /// The host app's own PiP window (top-left normalized), ignored by motion checks.
     private var pipMask: CGRect?
+    private var previewFramesWritten = 0
+    private var ocrFramesWritten = 0
+    private var jpegFailures = 0
+    private var lastJPEGErrorLog = Date.distantPast
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         lastPreview = .distantPast
@@ -35,7 +58,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastSignature = []
         lastChange = .distantPast
         pendingSettle = false
+        previewFramesWritten = 0
+        ocrFramesWritten = 0
+        jpegFailures = 0
         voiceMode = false
+        broadcastLog("broadcast started")
         audioBytes.removeAll(keepingCapacity: true)
         audioFrames = 0
         guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return }
@@ -64,6 +91,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
+        broadcastLog("broadcast finished preview=\(previewFramesWritten) ocr=\(ocrFramesWritten) jpegFailures=\(jpegFailures)")
         if let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
             flushAudio(to: folder)
             writeState("stopped", to: folder)
@@ -123,17 +151,29 @@ final class SampleHandler: RPBroadcastSampleHandler {
             shouldOCRFrame = true
         }
         guard shouldPreview || shouldOCRFrame else { return }
-        let input = CIImage(cvPixelBuffer: buffer)
-        if shouldPreview {
-            lastPreview = now
-            writeJPEG(input, longestSide: 780, quality: 0.5,
-                      to: folder.appendingPathComponent("frame.jpg"))
+        // ReplayKit does not guarantee a per-sample autorelease pool. Bound every
+        // JPEG conversion so CI/CG temporaries cannot accumulate to the extension's
+        // memory limit. 1440 px also lowers peak OCR-frame memory versus 1800 px.
+        autoreleasepool {
+            let input = CIImage(cvPixelBuffer: buffer)
+            if shouldPreview {
+                lastPreview = now
+                if writeJPEG(input, longestSide: 780, quality: 0.5,
+                             to: folder.appendingPathComponent("frame.jpg")) {
+                    previewFramesWritten += 1
+                }
+            }
+            if shouldOCRFrame {
+                lastOCRFrame = now
+                if settled { pendingSettle = false }
+                if writeJPEG(input, longestSide: 1440, quality: 0.76,
+                             to: folder.appendingPathComponent("ocr-frame.jpg")) {
+                    ocrFramesWritten += 1
+                }
+            }
         }
-        if shouldOCRFrame {
-            lastOCRFrame = now
-            if settled { pendingSettle = false }
-            writeJPEG(input, longestSide: 1800, quality: 0.78,
-                      to: folder.appendingPathComponent("ocr-frame.jpg"))
+        if previewFramesWritten > 0, previewFramesWritten % 30 == 0, shouldPreview {
+            broadcastLog("frames preview=\(previewFramesWritten) ocr=\(ocrFramesWritten) jpegFailures=\(jpegFailures)")
         }
     }
 
@@ -295,13 +335,30 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func writeJPEG(_ input: CIImage, longestSide: CGFloat, quality: CGFloat, to url: URL) {
+    @discardableResult
+    private func writeJPEG(_ input: CIImage, longestSide: CGFloat, quality: CGFloat, to url: URL) -> Bool {
         let scale = min(1, longestSide / max(input.extent.width, input.extent.height))
         let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let data = context.jpegRepresentation(of: resized,
                                                      colorSpace: CGColorSpaceCreateDeviceRGB(),
-                                                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]) else { return }
-        try? data.write(to: url, options: .atomic)
+                                                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]) else {
+            recordJPEGFailure("CIContext 无法生成 JPEG：\(url.lastPathComponent)")
+            return false
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            recordJPEGFailure("写入 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func recordJPEGFailure(_ message: String) {
+        jpegFailures += 1
+        guard Date().timeIntervalSince(lastJPEGErrorLog) > 5 else { return }
+        lastJPEGErrorLog = Date()
+        broadcastLog("JPEG failure #\(jpegFailures): \(message)")
     }
 
     private func writeState(_ state: String, to folder: URL) {
