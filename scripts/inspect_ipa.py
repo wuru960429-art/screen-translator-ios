@@ -62,9 +62,9 @@ def main():
            str(app_info.get("MinimumOSVersion")))
     record("audio" in (app_info.get("UIBackgroundModes") or []), "主 App 后台音频模式已声明",
            str(app_info.get("UIBackgroundModes")))
-    record(app_info.get("CFBundleShortVersionString") == os.environ.get("VERSION", "0.1.1"),
+    record(app_info.get("CFBundleShortVersionString") == os.environ.get("VERSION", "0.1.2"),
            "版本号一致", str(app_info.get("CFBundleShortVersionString")))
-    record(app_info.get("CFBundleVersion") == os.environ.get("BUILD_NUMBER", "2"),
+    record(app_info.get("CFBundleVersion") == os.environ.get("BUILD_NUMBER", "3"),
            "构建号一致", str(app_info.get("CFBundleVersion")))
 
     app_exe = APP / app_info.get("CFBundleExecutable", "Lingjing")

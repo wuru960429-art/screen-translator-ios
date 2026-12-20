@@ -10,9 +10,12 @@
 - 广播扩展 preferredExtension -> com.wuru.screentranslator.broadcast
 - 显示名 / 界面品牌 -> 屏幕翻译
 """
+import base64
+import gzip
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 
 ROOT = pathlib.Path(".").resolve()
@@ -97,8 +100,8 @@ def main() -> int:
         s = s.replace(OLD_BUNDLE, APP_BUNDLE)
         s = s.replace(OLD_PREFIX, NEW_PREFIX)
         s = s.replace("group." + APP_BUNDLE, GROUP)
-        s = s.replace("CURRENT_PROJECT_VERSION = 1;", "CURRENT_PROJECT_VERSION = 2;")
-        s = s.replace("MARKETING_VERSION = 0.1;", "MARKETING_VERSION = 0.1.1;")
+        s = s.replace("CURRENT_PROJECT_VERSION = 1;", "CURRENT_PROJECT_VERSION = 3;")
+        s = s.replace("MARKETING_VERSION = 0.1;", "MARKETING_VERSION = 0.1.2;")
         # 品牌文案（先长后短，避免“屏幕翻译翻译”）
         s = s.replace("青译翻译", "屏幕翻译")
         s = s.replace("青译屏幕采集", "屏幕翻译录制")
@@ -106,7 +109,13 @@ def main() -> int:
         s = s.replace("青译", "屏幕翻译")
         path.write_text(s, encoding="utf-8")
 
-    # 5. 校验改造结果
+    # 5. 应用 v0.1.2 的帧新鲜度、看门狗、防递归和 Release 诊断修复。
+    # 使用补丁而不是只改已提交 iOS/，确保 Actions 从上游重建时不会覆盖修复。
+    encoded = (ROOT / "scripts" / "v0.1.2-fixes.patch.gz.b64").read_text(encoding="ascii")
+    patch_bytes = gzip.decompress(base64.b64decode(encoded))
+    subprocess.run(["patch", "-p1"], input=patch_bytes, cwd=ROOT, check=True)
+
+    # 6. 校验改造结果
     checks = {}
 
     def check(name, cond):
@@ -147,6 +156,11 @@ def main() -> int:
     handler = (dst_ios / "LingjingBroadcast/SampleHandler.swift").read_text(encoding="utf-8")
     check("Screen.swift 新 App Group", f'let sharedGroup = "{GROUP}"' in screen)
     check("SampleHandler.swift 新 App Group", f'private let group = "{GROUP}"' in handler)
+    check("v0.1.2 旧译文新鲜度门槛", "FrameSignature.isSame(FrameSignature.make(image), overlaySourceSignature" in screen)
+    check("v0.1.2 OCR 看门狗", "resetRecognitionAfterTimeout" in screen)
+    check("v0.1.2 防递归兜底", "never feed the recursive mirror" in screen)
+    check("v0.1.2 Release 诊断", "DiagnosticLog.write(message)" in screen)
+    check("v0.1.2 扩展 JPEG 内存池", "autoreleasepool" in handler and "longestSide: 1440" in handler)
     check("preferredExtension 改为新扩展包名", f'view.preferredExtension = "{APP_BUNDLE}.broadcast"' in screen)
     check("显示名写入主工程", 'INFOPLIST_KEY_CFBundleDisplayName = "屏幕翻译"' in pbx)
     check("广播扩展显示名中文", "屏幕翻译录制" in (dst_ios / "LingjingBroadcast/Info.plist").read_text(encoding="utf-8"))
