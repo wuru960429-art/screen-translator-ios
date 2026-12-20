@@ -149,6 +149,7 @@ def main() -> int:
     check("v0.1.3 绿点按状态绘制", "voiceCaption == nil && showsLocatorMarks" in screen)
     check("v0.1.3 定位像素 Y 修正", "Convert to UIKit top-left rows" in screen)
     check("v0.1.3 ML Kit 超时与并发限制", "MLKitContinuationBox" in (dst_ios / "Lingjing/MLKitEngine.swift").read_text(encoding="utf-8"))
+    check("v0.1.3 ML Kit 语言可用性可选值解包", "language.code.map { MLKitEngine.language($0) != nil } ?? false" in (dst_ios / "Lingjing/LingjingApp.swift").read_text(encoding="utf-8"))
     check("preferredExtension 改为新扩展包名", f'view.preferredExtension = "{APP_BUNDLE}.broadcast"' in screen)
     check("显示名写入主工程", 'INFOPLIST_KEY_CFBundleDisplayName = "屏幕翻译"' in pbx)
     check("广播扩展显示名中文", "屏幕翻译录制" in (dst_ios / "LingjingBroadcast/Info.plist").read_text(encoding="utf-8"))
